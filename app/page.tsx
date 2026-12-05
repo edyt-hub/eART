@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
@@ -73,7 +73,28 @@ type Exhibition = {
   status: string;
 };
 
-type ChatMessage = { from: "me" | "them"; text: string };
+// Named ArtComment so it doesn't clash with the browser's built-in Comment type.
+type ArtComment = {
+  id: string;
+  artwork_id: string;
+  user_id: string;
+  text: string;
+  created_at: string;
+};
+
+type DirectMessage = {
+  id: string;
+  sender_id: string;
+  receiver_id: string;
+  text: string;
+  created_at: string;
+  read_at: string | null;
+};
+
+type Like = {
+  user_id: string;
+  artwork_id: string;
+};
 
 // ---------------------------------------------------------------------------
 // DEMO DATA (used until real data exists in Supabase)
@@ -150,12 +171,6 @@ const uploadCategories = [
   "Other",
 ];
 
-const demoChats = [
-  { name: "Amara N.", message: "Thank you for appreciating my work!", time: "10:42", image: "photo-1534528741775-53994a69daeb", unread: true },
-  { name: "David K.", message: "I have uploaded something new.", time: "Yesterday", image: "photo-1500648767791-00dcc994a43e", unread: false },
-  { name: "Lena M.", message: "That exhibition looks interesting.", time: "Monday", image: "photo-1531123897727-8f129e1688ce", unread: false },
-];
-
 const initialProfile = {
   name: "Artist Name",
   username: "@yourname",
@@ -188,6 +203,20 @@ function exhibitionStatus(dateText: string, today: Date | null) {
   const b = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
   if (a === b) return "Today";
   return a > b ? "Upcoming" : "Ended";
+}
+
+// "10:42" for today, otherwise a short date.
+function shortTime(iso: string) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
 function Avatar({
@@ -262,7 +291,6 @@ export default function Home() {
   const [selectedCountry, setSelectedCountry] = useState("");
   const [search, setSearch] = useState("");
   const [homeCategory, setHomeCategory] = useState("For you");
-  const [selectedChat, setSelectedChat] = useState("");
   const [selectedArtist, setSelectedArtist] = useState<Artist | null>(null);
 
   const [profile, setProfile] = useState(initialProfile);
@@ -283,6 +311,16 @@ export default function Home() {
   const [currentUserId, setCurrentUserId] = useState("");
   const [followBusy, setFollowBusy] = useState(false);
   const [feedMessage, setFeedMessage] = useState("");
+
+  // SOCIAL STATE: comments, saves, messages
+  const [comments, setComments] = useState<ArtComment[]>([]);
+  const [savedIds, setSavedIds] = useState<string[]>([]);
+  const [likes, setLikes] = useState<Like[]>([]);
+  const [messages, setMessages] = useState<DirectMessage[]>([]);
+  const [chatPartnerId, setChatPartnerId] = useState("");
+  const [openArtworkId, setOpenArtworkId] = useState("");
+  const [commentDraft, setCommentDraft] = useState("");
+  const [toast, setToast] = useState("");
 
   const [view, setView] = useState<
     "main" | "settings" | "edit-profile" | "artist-profile"
@@ -308,8 +346,8 @@ export default function Home() {
   const [isPrivate, setIsPrivate] = useState(false);
   const [messagePermission, setMessagePermission] = useState("Everyone");
 
-  const [chatLog, setChatLog] = useState<Record<string, ChatMessage[]>>({});
   const [chatDraft, setChatDraft] = useState("");
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [globeSize, setGlobeSize] = useState({ width: 900, height: 650 });
 
@@ -465,57 +503,94 @@ export default function Home() {
           };
         });
 
-        // Follows (non-fatal if the table is missing)
+        // Follows, saves, comments and messages are all non-fatal: if a table is
+        // missing or unreachable, the rest of the app still loads.
         const { data: followsData, error: followsError } = await supabase
           .from("follows")
           .select("follower_id, following_id");
 
         if (followsError) console.error("Follows loading error:", followsError);
 
+        const { data: savesData, error: savesError } = await supabase
+          .from("saves")
+          .select("artwork_id")
+          .eq("user_id", user.id);
+
+        if (savesError) console.error("Saves loading error:", savesError);
+
+        const { data: commentsData, error: commentsError } = await supabase
+          .from("comments")
+          .select("*")
+          .order("created_at", { ascending: true });
+
+        if (commentsError) console.error("Comments loading error:", commentsError);
+
+        const { data: messagesData, error: messagesError } = await supabase
+          .from("messages")
+          .select("*")
+          .or(`sender_id.eq.${user.id},receiver_id.eq.${user.id}`)
+          .order("created_at", { ascending: true });
+
+        if (messagesError) console.error("Messages loading error:", messagesError);
+
+        const { data: likesData, error: likesError } = await supabase
+          .from("likes")
+          .select("user_id, artwork_id");
+
+        if (likesError) console.error("Likes loading error:", likesError);
+
         if (!isMounted) return;
 
         setRegisteredArtists(loadedArtists);
         setDbArtworks(loadedArtworks);
         setFollows(followsData || []);
+        setSavedIds((savesData || []).map((s: any) => s.artwork_id));
+        setComments((commentsData as ArtComment[]) || []);
+        setMessages((messagesData as DirectMessage[]) || []);
+        setLikes((likesData as Like[]) || []);
 
-        if (user) {
-          const own = (profilesData || []).find((p: any) => p.id === user.id);
+        // Shared link: /?art=<id> opens that artwork.
+        const sharedId = new URLSearchParams(window.location.search).get("art");
+        if (sharedId) setOpenArtworkId(sharedId);
 
-          // Signed in but onboarding not finished: finish it first.
-          if (!own || !own.username || !own.country) {
-            router.replace("/onboarding");
-            return;
-          }
+        const own = (profilesData || []).find((p: any) => p.id === user.id);
 
-          if (own) {
-            const cleanUsername = (own.username || "").replace(/^@/, "");
-            const avatarColumn = "avatar_url" in own ? "avatar_url" : "avatar";
-
-            const loadedProfile = {
-              name: cleanUsername || "Artist",
-              username: cleanUsername ? `@${cleanUsername}` : "@yourname",
-              country: own.country || "",
-              category: Array.isArray(own.niches) && own.niches.length > 0
-                ? own.niches.join(", ")
-                : "Visual artist",
-              bio: own.bio || "",
-              avatar: own[avatarColumn] || "",
-            };
-
-            setProfileSchema({ avatarColumn, hasNiches: "niches" in own });
-            setProfile(loadedProfile);
-            setEditDraft(loadedProfile);
-            setProfileError("");
-          } else {
-            setProfileError("No profile was found. Please complete onboarding first.");
-          }
-        } else {
-          setProfileError("Please log in to view your profile.");
+        // Signed in but onboarding not finished: finish it first.
+        if (!own || !own.username || !own.country) {
+          router.replace("/onboarding");
+          return;
         }
 
+        const cleanUsername = (own.username || "").replace(/^@/, "");
+        const avatarColumn = "avatar_url" in own ? "avatar_url" : "avatar";
+
+        const loadedProfile = {
+          name: cleanUsername || "Artist",
+          username: cleanUsername ? `@${cleanUsername}` : "@yourname",
+          country: own.country || "",
+          category:
+            Array.isArray(own.niches) && own.niches.length > 0
+              ? own.niches.join(", ")
+              : "Visual artist",
+          bio: own.bio || "",
+          avatar: own[avatarColumn] || "",
+        };
+
+        setProfileSchema({ avatarColumn, hasNiches: "niches" in own });
+        setProfile(loadedProfile);
+        setEditDraft(loadedProfile);
+        setProfileError("");
+
+        const problems: string[] = [];
+        if (followsError) problems.push("follows");
+        if (savesError) problems.push("saved artwork");
+        if (commentsError) problems.push("comments");
+        if (messagesError) problems.push("messages");
+        if (likesError) problems.push("likes");
+
         setFeedMessage(
-          followsError
-            ? "Artists and artwork loaded. Follow information could not be loaded."
+          problems.length > 0
+            ? `Artists and artwork loaded. Could not load: ${problems.join(", ")}.`
             : ""
         );
         setProfileLoading(false);
@@ -534,6 +609,52 @@ export default function Home() {
       isMounted = false;
     };
   }, []);
+
+  // LIVE MESSAGES: new messages sent to you appear instantly.
+  useEffect(() => {
+    if (!currentUserId) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const channel = supabase
+      .channel(`messages-${currentUserId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "messages",
+          filter: `receiver_id=eq.${currentUserId}`,
+        },
+        (payload: any) => {
+          const m = payload.new as DirectMessage;
+          setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [currentUserId]);
+
+  // While a conversation is open, mark incoming messages as read.
+  useEffect(() => {
+    if (!chatPartnerId || !currentUserId) return;
+    const hasUnread = messages.some(
+      (m) =>
+        m.sender_id === chatPartnerId &&
+        m.receiver_id === currentUserId &&
+        !m.read_at
+    );
+    if (hasUnread) markThreadRead(chatPartnerId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatPartnerId, messages, currentUserId]);
+
+  // Scroll to the newest message.
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, chatPartnerId]);
 
   // -------------------------------------------------------------------------
   // DERIVED DATA
@@ -557,6 +678,11 @@ export default function Home() {
     () => [...dbArtworks, ...artworks],
     [dbArtworks]
   );
+
+  const openArtwork =
+    allArtworks.find((a) => a.id && a.id === openArtworkId) || null;
+
+  const savedArtworks = dbArtworks.filter((a) => a.id && savedIds.includes(a.id));
 
   // Countries that have artwork AND exist on the globe (used by "Surprise me").
   const surpriseCountries = useMemo(() => {
@@ -634,6 +760,33 @@ export default function Home() {
 
   const myArtworks = dbArtworks.filter((art) => art.isOwn);
 
+  // CONVERSATIONS: one entry per person you've messaged, newest first.
+  const conversations = useMemo(() => {
+    const map = new Map<string, DirectMessage[]>();
+    messages.forEach((m) => {
+      const other = m.sender_id === currentUserId ? m.receiver_id : m.sender_id;
+      map.set(other, [...(map.get(other) || []), m]);
+    });
+    return Array.from(map.entries())
+      .map(([partnerId, msgs]) => ({
+        partnerId,
+        last: msgs[msgs.length - 1],
+        unread: msgs.filter((m) => m.receiver_id === currentUserId && !m.read_at)
+          .length,
+      }))
+      .sort((a, b) => b.last.created_at.localeCompare(a.last.created_at));
+  }, [messages, currentUserId]);
+
+  const totalUnread = conversations.reduce((n, c) => n + c.unread, 0);
+
+  const partner = registeredArtists.find((a) => a.id === chatPartnerId);
+
+  const threadMessages = messages.filter(
+    (m) =>
+      (m.sender_id === chatPartnerId && m.receiver_id === currentUserId) ||
+      (m.receiver_id === chatPartnerId && m.sender_id === currentUserId)
+  );
+
   function followerCount(id?: string) {
     return id ? follows.filter((f) => f.following_id === id).length : 0;
   }
@@ -650,17 +803,39 @@ export default function Home() {
     );
   }
 
+  function commentCount(artworkId?: string) {
+    return artworkId ? comments.filter((c) => c.artwork_id === artworkId).length : 0;
+  }
+
+  function likeCount(artworkId?: string) {
+    return artworkId ? likes.filter((l) => l.artwork_id === artworkId).length : 0;
+  }
+
+  function hasLiked(artworkId?: string) {
+    return (
+      !!artworkId &&
+      !!currentUserId &&
+      likes.some((l) => l.artwork_id === artworkId && l.user_id === currentUserId)
+    );
+  }
+
   // -------------------------------------------------------------------------
   // ACTIONS
   // -------------------------------------------------------------------------
+
+  function showToast(text: string) {
+    setToast(text);
+    setTimeout(() => setToast(""), 2400);
+  }
 
   function goTo(page: string) {
     setActivePage(page);
     setSelectedCountry("");
     setSearch("");
-    setSelectedChat("");
+    setChatPartnerId("");
     setSelectedArtist(null);
     setSelectedExhibition(null);
+    setOpenArtworkId("");
     setShowNotifications(false);
     setView("main");
     if (typeof window !== "undefined") window.scrollTo({ top: 0 });
@@ -697,6 +872,8 @@ export default function Home() {
       artists.find((item) => item.name === name);
 
     if (artist) {
+      setOpenArtworkId("");
+      setChatPartnerId("");
       setSelectedArtist(artist);
       setView("artist-profile");
       if (typeof window !== "undefined") window.scrollTo({ top: 0 });
@@ -711,13 +888,14 @@ export default function Home() {
     );
   }
 
+  // ----- FOLLOW / UNFOLLOW -----
   async function toggleFollowArtist(artist: Artist) {
     if (!artist.id) {
-      setFeedMessage("This is a demo artist and cannot be followed yet.");
+      showToast("This is a demo artist and cannot be followed yet.");
       return;
     }
     if (!currentUserId) {
-      setFeedMessage("Please log in to follow artists.");
+      showToast("Please log in to follow artists.");
       return;
     }
     if (artist.id === currentUserId) return;
@@ -725,42 +903,241 @@ export default function Home() {
     const supabase = getSupabase();
     if (!supabase) return;
 
+    const targetId = artist.id;
+    const wasFollowing = isFollowing(targetId);
+
     setFollowBusy(true);
-    setFeedMessage("");
+
+    // Update the screen immediately, then undo if the database refuses.
+    setFollows((prev) =>
+      wasFollowing
+        ? prev.filter(
+            (f) => !(f.follower_id === currentUserId && f.following_id === targetId)
+          )
+        : [...prev, { follower_id: currentUserId, following_id: targetId }]
+    );
 
     try {
-      if (isFollowing(artist.id)) {
-        const { error } = await supabase
-          .from("follows")
-          .delete()
-          .eq("follower_id", currentUserId)
-          .eq("following_id", artist.id);
-        if (error) throw error;
+      const { error } = wasFollowing
+        ? await supabase
+            .from("follows")
+            .delete()
+            .eq("follower_id", currentUserId)
+            .eq("following_id", targetId)
+        : await supabase
+            .from("follows")
+            .insert({ follower_id: currentUserId, following_id: targetId });
 
-        setFollows((prev) =>
-          prev.filter(
-            (f) => !(f.follower_id === currentUserId && f.following_id === artist.id)
-          )
-        );
-      } else {
-        const { error } = await supabase
-          .from("follows")
-          .insert({ follower_id: currentUserId, following_id: artist.id });
-        if (error) throw error;
-
-        setFollows((prev) => [
-          ...prev,
-          { follower_id: currentUserId, following_id: artist.id as string },
-        ]);
-      }
+      if (error) throw error;
+      showToast(wasFollowing ? `Unfollowed ${artist.name}` : `Following ${artist.name}`);
     } catch (error: any) {
       console.error("Follow error:", error);
-      setFeedMessage(error?.message || "Could not update follow.");
+      // Undo the optimistic change.
+      setFollows((prev) =>
+        wasFollowing
+          ? [...prev, { follower_id: currentUserId, following_id: targetId }]
+          : prev.filter(
+              (f) => !(f.follower_id === currentUserId && f.following_id === targetId)
+            )
+      );
+      showToast(error?.message || "Could not update follow.");
     } finally {
       setFollowBusy(false);
     }
   }
 
+  // ----- SAVE -----
+  async function toggleSave(art: Artwork) {
+    if (!art.id) return showToast("Demo artwork can't be saved.");
+    if (!currentUserId) return showToast("Log in to save artwork.");
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const artId = art.id;
+    const wasSaved = savedIds.includes(artId);
+
+    setSavedIds((prev) =>
+      wasSaved ? prev.filter((i) => i !== artId) : [...prev, artId]
+    );
+
+    const { error } = wasSaved
+      ? await supabase
+          .from("saves")
+          .delete()
+          .eq("user_id", currentUserId)
+          .eq("artwork_id", artId)
+      : await supabase
+          .from("saves")
+          .insert({ user_id: currentUserId, artwork_id: artId });
+
+    if (error) {
+      console.error("Save error:", error);
+      setSavedIds((prev) =>
+        wasSaved ? [...prev, artId] : prev.filter((i) => i !== artId)
+      );
+      showToast("Could not update saved artwork.");
+    } else {
+      showToast(wasSaved ? "Removed from saved" : "Saved");
+    }
+  }
+
+  // ----- LIKES -----
+  async function toggleLike(art: Artwork) {
+    if (!art.id) return showToast("Demo artwork can't be liked.");
+    if (!currentUserId) return showToast("Log in to like artwork.");
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const artId = art.id;
+    const wasLiked = hasLiked(artId);
+
+    // Update the screen immediately, undo if the database refuses.
+    setLikes((prev) =>
+      wasLiked
+        ? prev.filter((l) => !(l.artwork_id === artId && l.user_id === currentUserId))
+        : [...prev, { user_id: currentUserId, artwork_id: artId }]
+    );
+
+    const { error } = wasLiked
+      ? await supabase
+          .from("likes")
+          .delete()
+          .eq("user_id", currentUserId)
+          .eq("artwork_id", artId)
+      : await supabase
+          .from("likes")
+          .insert({ user_id: currentUserId, artwork_id: artId });
+
+    if (error) {
+      console.error("Like error:", error);
+      setLikes((prev) =>
+        wasLiked
+          ? [...prev, { user_id: currentUserId, artwork_id: artId }]
+          : prev.filter((l) => !(l.artwork_id === artId && l.user_id === currentUserId))
+      );
+      showToast(error.message || "Could not update like.");
+    }
+  }
+
+  // ----- COMMENTS -----
+  async function addComment() {
+    const text = commentDraft.trim();
+    if (!text || !openArtwork?.id) return;
+    if (!currentUserId) return showToast("Log in to comment.");
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const { data, error } = await supabase
+      .from("comments")
+      .insert({ artwork_id: openArtwork.id, user_id: currentUserId, text })
+      .select("*")
+      .single();
+
+    if (error) {
+      console.error("Comment error:", error);
+      return showToast("Could not post comment.");
+    }
+    setComments((prev) => [...prev, data as ArtComment]);
+    setCommentDraft("");
+  }
+
+  async function deleteComment(id: string) {
+    const supabase = getSupabase();
+    if (!supabase) return;
+    const { error } = await supabase.from("comments").delete().eq("id", id);
+    if (error) {
+      console.error("Delete comment error:", error);
+      return showToast("Could not delete comment.");
+    }
+    setComments((prev) => prev.filter((c) => c.id !== id));
+  }
+
+  // ----- SHARE -----
+  async function shareArtwork(art: Artwork) {
+    const url = art.id
+      ? `${window.location.origin}/?art=${art.id}`
+      : window.location.origin;
+    try {
+      if (navigator.share) {
+        await navigator.share({
+          title: art.title,
+          text: `${art.title} by ${art.artist} on e-ART`,
+          url,
+        });
+      } else {
+        await navigator.clipboard.writeText(url);
+        showToast("Link copied");
+      }
+    } catch {
+      /* the person closed the share sheet */
+    }
+  }
+
+  // ----- MESSAGES -----
+  async function markThreadRead(partnerId: string) {
+    const supabase = getSupabase();
+    if (!supabase || !currentUserId) return;
+    const now = new Date().toISOString();
+
+    // Update the screen first so the effect above doesn't fire twice.
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.sender_id === partnerId && m.receiver_id === currentUserId && !m.read_at
+          ? { ...m, read_at: now }
+          : m
+      )
+    );
+
+    const { error } = await supabase
+      .from("messages")
+      .update({ read_at: now })
+      .eq("sender_id", partnerId)
+      .eq("receiver_id", currentUserId)
+      .is("read_at", null);
+
+    if (error) console.error("Mark read error:", error);
+  }
+
+  function openChat(artistId?: string) {
+    if (!artistId) return showToast("This is a demo artist and can't be messaged.");
+    if (!currentUserId) return showToast("Log in to send messages.");
+    if (artistId === currentUserId) return;
+
+    setActivePage("Chats");
+    setView("main");
+    setSelectedArtist(null);
+    setOpenArtworkId("");
+    setChatPartnerId(artistId);
+    if (typeof window !== "undefined") window.scrollTo({ top: 0 });
+  }
+
+  async function sendChatMessage() {
+    const text = chatDraft.trim();
+    if (!text || !chatPartnerId || !currentUserId) return;
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    setChatDraft("");
+
+    const { data, error } = await supabase
+      .from("messages")
+      .insert({ sender_id: currentUserId, receiver_id: chatPartnerId, text })
+      .select("*")
+      .single();
+
+    if (error) {
+      console.error("Send message error:", error);
+      setChatDraft(text);
+      return showToast("Message could not be sent.");
+    }
+    setMessages((prev) =>
+      prev.some((m) => m.id === (data as DirectMessage).id)
+        ? prev
+        : [...prev, data as DirectMessage]
+    );
+  }
+
+  // ----- UPLOAD -----
   function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -974,21 +1351,10 @@ export default function Home() {
     setEditDraft(initialProfile);
     setProfileError("Please log in to view your profile.");
     setDbArtworks((prev) => prev.map((a) => ({ ...a, isOwn: false })));
+    setMessages([]);
+    setSavedIds([]);
+    setLikes([]);
     router.replace("/login");
-  }
-
-  function sendChatMessage() {
-    const text = chatDraft.trim();
-    if (!text || !selectedChat) return;
-
-    setChatLog((prev) => ({
-      ...prev,
-      [selectedChat]: [
-        ...(prev[selectedChat] || []),
-        { from: "me", text },
-      ],
-    }));
-    setChatDraft("");
   }
 
   // -------------------------------------------------------------------------
@@ -1006,7 +1372,36 @@ export default function Home() {
     );
   }
 
+  function followButton(artist: Artist) {
+    if (artist.id && artist.id === currentUserId) {
+      return (
+        <span className={`${muted} text-sm border ${border} rounded-full px-5 py-2`}>
+          This is you
+        </span>
+      );
+    }
+
+    const following = isFollowing(artist.id);
+
+    return (
+      <button
+        onClick={() => toggleFollowArtist(artist)}
+        disabled={followBusy}
+        className={`rounded-full px-6 py-2.5 text-sm font-semibold transition disabled:opacity-50 ${
+          following
+            ? `border ${border} hover:border-red-400 hover:text-red-500`
+            : "bg-[#d6a437] text-black hover:bg-[#e5bd55]"
+        }`}
+      >
+        {following ? "Following" : "Follow"}
+      </button>
+    );
+  }
+
   function artworkCard(art: Artwork, index: number) {
+    const saved = !!art.id && savedIds.includes(art.id);
+    const liked = hasLiked(art.id);
+
     return (
       <article
         key={`${art.id || art.title}-${index}`}
@@ -1021,9 +1416,10 @@ export default function Home() {
             src={imageUrl(art.image)}
             alt={art.title}
             loading="lazy"
+            onClick={() => art.id && setOpenArtworkId(art.id)}
             className={`w-full object-cover transition duration-500 group-hover:scale-[1.03] ${
-              index % 3 === 0 ? "h-72" : index % 3 === 1 ? "h-96" : "h-80"
-            }`}
+              art.id ? "cursor-pointer" : ""
+            } ${index % 3 === 0 ? "h-72" : index % 3 === 1 ? "h-96" : "h-80"}`}
           />
         </div>
 
@@ -1047,6 +1443,48 @@ export default function Home() {
           {art.description && (
             <p className={`${muted} text-sm mt-2`}>{art.description}</p>
           )}
+
+          <div className="flex items-center gap-5 mt-4 text-sm">
+            {art.id && (
+              <button
+                onClick={() => toggleLike(art)}
+                aria-label={liked ? "Unlike" : "Like"}
+                className={`transition ${
+                  liked
+                    ? "text-red-500 font-semibold"
+                    : `${muted} hover:text-red-500`
+                }`}
+              >
+                {liked ? "♥" : "♡"} {likeCount(art.id)}
+              </button>
+            )}
+            {art.id && (
+              <button
+                onClick={() => toggleSave(art)}
+                className={`transition ${
+                  saved
+                    ? "text-[#d6a437] font-semibold"
+                    : `${muted} hover:text-[#d6a437]`
+                }`}
+              >
+                {saved ? "★ Saved" : "☆ Save"}
+              </button>
+            )}
+            {art.id && (
+              <button
+                onClick={() => setOpenArtworkId(art.id!)}
+                className={`${muted} hover:text-[#d6a437] transition`}
+              >
+                💬 {commentCount(art.id)}
+              </button>
+            )}
+            <button
+              onClick={() => shareArtwork(art)}
+              className={`${muted} hover:text-[#d6a437] transition`}
+            >
+              ↗ Share
+            </button>
+          </div>
         </div>
       </article>
     );
@@ -1072,6 +1510,7 @@ export default function Home() {
             {artist.category} · {artist.country}
           </p>
           <p className={`${muted} text-sm mt-2 line-clamp-2`}>{artist.bio}</p>
+          <div className="mt-3 flex flex-wrap gap-2">{followButton(artist)}</div>
         </div>
       </div>
     );
@@ -1133,32 +1572,6 @@ export default function Home() {
     );
   }
 
-  function followButton(artist: Artist) {
-    if (artist.id && artist.id === currentUserId) {
-      return (
-        <span className={`${muted} text-sm border ${border} rounded-full px-5 py-2`}>
-          This is you
-        </span>
-      );
-    }
-
-    const following = isFollowing(artist.id);
-
-    return (
-      <button
-        onClick={() => toggleFollowArtist(artist)}
-        disabled={followBusy}
-        className={`rounded-full px-6 py-2.5 text-sm font-semibold transition disabled:opacity-50 ${
-          following
-            ? `border ${border} hover:border-red-400`
-            : "bg-[#d6a437] text-black hover:bg-[#e5bd55]"
-        }`}
-      >
-        {following ? "Following" : "Follow"}
-      </button>
-    );
-  }
-
   // -------------------------------------------------------------------------
   // RENDER
   // -------------------------------------------------------------------------
@@ -1185,7 +1598,7 @@ export default function Home() {
               <button
                 key={item.name}
                 onClick={() => goTo(item.name)}
-                className={`text-sm transition ${
+                className={`relative text-sm transition ${
                   activePage === item.name
                     ? "font-bold text-[#d6a437]"
                     : `${muted} hover:text-[#d6a437]`
@@ -1197,6 +1610,11 @@ export default function Home() {
                 aria-label={item.name}
               >
                 {item.name === "Upload" ? "+" : item.name}
+                {item.name === "Chats" && totalUnread > 0 && (
+                  <span className="absolute -top-2 -right-4 bg-[#d6a437] text-black text-[9px] rounded-full min-w-4 h-4 px-1 flex items-center justify-center font-bold">
+                    {totalUnread}
+                  </span>
+                )}
               </button>
             ))}
           </div>
@@ -1678,73 +2096,124 @@ export default function Home() {
 
       {activePage === "Chats" && view === "main" && (
         <section className="max-w-4xl mx-auto px-5 md:px-10 py-12 min-h-[85vh]">
-          {!selectedChat ? (
+          {!chatPartnerId ? (
             <>
               <h1 className="text-4xl font-semibold tracking-tight mb-8">Chats.</h1>
-              <div className={`border rounded-2xl overflow-hidden ${panel}`}>
-                {demoChats.map((chat) => (
+
+              {conversations.length === 0 ? (
+                <div className={`border rounded-2xl p-8 text-center ${panel}`}>
+                  <p className="text-sm">No messages yet.</p>
+                  <p className={`${muted} text-xs mt-2`}>
+                    Open an artist's profile and tap Message to start a conversation.
+                  </p>
                   <button
-                    key={chat.name}
-                    onClick={() => setSelectedChat(chat.name)}
-                    className={`w-full flex items-center gap-4 p-5 text-left border-b last:border-b-0 ${border} hover:bg-[#d6a437]/10`}
+                    onClick={() => {
+                      goTo("Explore");
+                      setExploreTab("Artists");
+                    }}
+                    className="mt-5 bg-[#d6a437] text-black rounded-full px-6 py-2.5 text-sm font-semibold"
                   >
-                    <Avatar src={chat.image} name={chat.name} size={48} />
-                    <div className="flex-1 min-w-0">
-                      <p className="font-semibold">{chat.name}</p>
-                      <p className={`${muted} text-sm truncate`}>{chat.message}</p>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <p className={`${muted} text-xs`}>{chat.time}</p>
-                      {chat.unread && (
-                        <span className="inline-block w-2.5 h-2.5 rounded-full bg-[#d6a437] mt-2" />
-                      )}
-                    </div>
+                    Find artists
                   </button>
-                ))}
-              </div>
-              <p className={`${muted} text-xs mt-4`}>
-                Chats are a preview for now. Messages are not saved yet.
-              </p>
+                </div>
+              ) : (
+                <div className={`border rounded-2xl overflow-hidden ${panel}`}>
+                  {conversations.map((c) => {
+                    const p = registeredArtists.find((a) => a.id === c.partnerId);
+                    return (
+                      <button
+                        key={c.partnerId}
+                        onClick={() => openChat(c.partnerId)}
+                        className={`w-full flex items-center gap-4 p-5 text-left border-b last:border-b-0 ${border} hover:bg-[#d6a437]/10`}
+                      >
+                        <Avatar src={p?.image} name={p?.name || "?"} size={48} />
+                        <div className="flex-1 min-w-0">
+                          <p className="font-semibold">{p?.name || "Artist"}</p>
+                          <p
+                            className={`text-sm truncate ${
+                              c.unread > 0 ? "font-semibold" : muted
+                            }`}
+                          >
+                            {c.last.sender_id === currentUserId ? "You: " : ""}
+                            {c.last.text}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className={`${muted} text-xs`}>
+                            {shortTime(c.last.created_at)}
+                          </p>
+                          {c.unread > 0 && (
+                            <span className="inline-flex mt-2 min-w-5 h-5 px-1.5 items-center justify-center rounded-full bg-[#d6a437] text-black text-[10px] font-bold">
+                              {c.unread}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </>
           ) : (
-            <div className={`border rounded-2xl overflow-hidden flex flex-col h-[70vh] ${panel}`}>
+            <div
+              className={`border rounded-2xl overflow-hidden flex flex-col h-[70vh] ${panel}`}
+            >
               <div className={`flex items-center gap-3 p-4 border-b ${border}`}>
-                <button onClick={() => setSelectedChat("")} className="text-xl px-2">
+                <button
+                  onClick={() => setChatPartnerId("")}
+                  className="text-xl px-2"
+                  aria-label="Back to chats"
+                >
                   ←
                 </button>
-                <Avatar
-                  src={demoChats.find((c) => c.name === selectedChat)?.image}
-                  name={selectedChat}
-                  size={36}
-                />
-                <p className="font-semibold">{selectedChat}</p>
+                <Avatar src={partner?.image} name={partner?.name || "?"} size={36} />
+                <button
+                  onClick={() => openArtist(partner?.name || "", partner?.id)}
+                  className="font-semibold hover:text-[#b1842d]"
+                >
+                  {partner?.name || "Artist"}
+                </button>
               </div>
 
               <div className="flex-1 overflow-y-auto p-5 space-y-3">
-                <div className="flex justify-start">
-                  <p className={`max-w-[75%] rounded-2xl px-4 py-2 text-sm ${isDark ? "bg-[#2a2a2a]" : "bg-gray-100"}`}>
-                    {demoChats.find((c) => c.name === selectedChat)?.message}
+                {threadMessages.length === 0 && (
+                  <p className={`${muted} text-sm text-center`}>
+                    No messages yet. Say hello.
                   </p>
-                </div>
+                )}
 
-                {(chatLog[selectedChat] || []).map((msg, i) => (
-                  <div
-                    key={i}
-                    className={`flex ${msg.from === "me" ? "justify-end" : "justify-start"}`}
-                  >
-                    <p
-                      className={`max-w-[75%] rounded-2xl px-4 py-2 text-sm ${
-                        msg.from === "me"
-                          ? "bg-[#d6a437] text-black"
-                          : isDark
-                          ? "bg-[#2a2a2a]"
-                          : "bg-gray-100"
-                      }`}
+                {threadMessages.map((m) => {
+                  const mine = m.sender_id === currentUserId;
+                  return (
+                    <div
+                      key={m.id}
+                      className={`flex ${mine ? "justify-end" : "justify-start"}`}
                     >
-                      {msg.text}
-                    </p>
-                  </div>
-                ))}
+                      <div className="max-w-[75%]">
+                        <p
+                          className={`rounded-2xl px-4 py-2 text-sm break-words ${
+                            mine
+                              ? "bg-[#d6a437] text-black"
+                              : isDark
+                              ? "bg-[#2a2a2a]"
+                              : "bg-gray-100"
+                          }`}
+                        >
+                          {m.text}
+                        </p>
+                        <p
+                          className={`${muted} text-[10px] mt-1 ${
+                            mine ? "text-right" : "text-left"
+                          }`}
+                        >
+                          {shortTime(m.created_at)}
+                          {mine && m.read_at ? " · Seen" : ""}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+                <div ref={chatEndRef} />
               </div>
 
               <div className={`flex gap-3 p-4 border-t ${border}`}>
@@ -1755,6 +2224,7 @@ export default function Home() {
                     if (e.key === "Enter") sendChatMessage();
                   }}
                   placeholder="Write a message"
+                  maxLength={2000}
                   className={`${inputStyle} mt-0 flex-1`}
                 />
                 <button
@@ -1808,6 +2278,16 @@ export default function Home() {
                       <strong>{followingCount(currentUserId)}</strong>{" "}
                       <span className={muted}>following</span>
                     </span>
+                    <span>
+                      <strong>
+                        {
+                          likes.filter((l) =>
+                            myArtworks.some((a) => a.id === l.artwork_id)
+                          ).length
+                        }
+                      </strong>{" "}
+                      <span className={muted}>likes</span>
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1846,6 +2326,18 @@ export default function Home() {
                     Upload artwork
                   </button>
                 </div>
+              )}
+
+              <h2 className="font-semibold text-lg mt-12 mb-5">Saved</h2>
+
+              {savedArtworks.length > 0 ? (
+                <div className="columns-1 sm:columns-2 gap-5">
+                  {savedArtworks.map((art, index) => artworkCard(art, index))}
+                </div>
+              ) : (
+                <p className={`${muted} text-sm`}>
+                  Artwork you save will appear here.
+                </p>
               )}
             </>
           )}
@@ -2057,17 +2549,29 @@ export default function Home() {
               </p>
               <p className={`${muted} text-sm mt-3 max-w-xl`}>{selectedArtist.bio}</p>
 
-              <div className="flex flex-wrap items-center gap-5 mt-4">
-                <span className="text-sm">
+              <div className="flex gap-6 mt-4 text-sm">
+                <span>
                   <strong>{followerCount(selectedArtist.id)}</strong>{" "}
                   <span className={muted}>followers</span>
                 </span>
-                {followButton(selectedArtist)}
+                <span>
+                  <strong>{followingCount(selectedArtist.id)}</strong>{" "}
+                  <span className={muted}>following</span>
+                </span>
               </div>
 
-              {feedMessage && (
-                <p className="text-sm text-red-500 mt-3">{feedMessage}</p>
-              )}
+              <div className="flex flex-wrap items-center gap-3 mt-4">
+                {followButton(selectedArtist)}
+
+                {selectedArtist.id && selectedArtist.id !== currentUserId && (
+                  <button
+                    onClick={() => openChat(selectedArtist.id)}
+                    className={`border ${border} rounded-full px-6 py-2.5 text-sm hover:border-[#d6a437]`}
+                  >
+                    Message
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
@@ -2091,6 +2595,138 @@ export default function Home() {
             );
           })()}
         </section>
+      )}
+
+      {/* ARTWORK DETAILS + COMMENTS */}
+
+      {openArtwork && openArtwork.id && (
+        <div
+          className="fixed inset-0 z-[200] bg-black/70 flex items-center justify-center p-4"
+          onClick={() => setOpenArtworkId("")}
+        >
+          <div
+            className={`max-w-4xl w-full max-h-[90vh] overflow-hidden rounded-2xl border flex flex-col md:flex-row ${panel}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={imageUrl(openArtwork.image)}
+              alt={openArtwork.title}
+              className="md:w-3/5 max-h-[40vh] md:max-h-none object-contain bg-black"
+            />
+
+            <div className="md:w-2/5 flex flex-col min-h-0 flex-1">
+              <div className={`p-5 border-b ${border}`}>
+                <div className="flex justify-between items-start gap-3">
+                  <div>
+                    <h2 className="font-semibold text-lg">{openArtwork.title}</h2>
+                    <p className={`${muted} text-sm mt-1`}>
+                      By {artistLink(openArtwork.artist, openArtwork.artistId)}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setOpenArtworkId("")}
+                    className={muted}
+                    aria-label="Close"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {openArtwork.description && (
+                  <p className={`${muted} text-sm mt-3`}>{openArtwork.description}</p>
+                )}
+
+                <div className="flex gap-3 mt-4">
+                  <button
+                    onClick={() => toggleLike(openArtwork)}
+                    className={`rounded-full px-4 py-2 text-xs font-semibold ${
+                      hasLiked(openArtwork.id)
+                        ? "bg-red-500 text-white"
+                        : `border ${border}`
+                    }`}
+                  >
+                    {hasLiked(openArtwork.id) ? "♥" : "♡"} {likeCount(openArtwork.id)}
+                  </button>
+                  <button
+                    onClick={() => toggleSave(openArtwork)}
+                    className={`rounded-full px-4 py-2 text-xs font-semibold ${
+                      savedIds.includes(openArtwork.id)
+                        ? "bg-[#d6a437] text-black"
+                        : `border ${border}`
+                    }`}
+                  >
+                    {savedIds.includes(openArtwork.id) ? "Saved" : "Save"}
+                  </button>
+                  <button
+                    onClick={() => shareArtwork(openArtwork)}
+                    className={`border ${border} rounded-full px-4 py-2 text-xs`}
+                  >
+                    Share
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-5 space-y-4 min-h-[120px]">
+                {commentCount(openArtwork.id) === 0 && (
+                  <p className={`${muted} text-sm`}>
+                    No comments yet. Start the conversation.
+                  </p>
+                )}
+
+                {comments
+                  .filter((c) => c.artwork_id === openArtwork.id)
+                  .map((c) => {
+                    const author = registeredArtists.find((a) => a.id === c.user_id);
+                    return (
+                      <div key={c.id} className="flex gap-3">
+                        <Avatar
+                          src={author?.image}
+                          name={author?.name || "?"}
+                          size={32}
+                        />
+                        <div className="flex-1 min-w-0">
+                          <p className="text-sm">
+                            <strong>{author?.name || "Artist"}</strong>{" "}
+                            <span className={`${muted} text-xs`}>
+                              {shortTime(c.created_at)}
+                            </span>
+                          </p>
+                          <p className="text-sm mt-0.5 break-words">{c.text}</p>
+                        </div>
+                        {c.user_id === currentUserId && (
+                          <button
+                            onClick={() => deleteComment(c.id)}
+                            className={`${muted} text-xs hover:text-red-500`}
+                          >
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+
+              <div className={`flex gap-2 p-4 border-t ${border}`}>
+                <input
+                  value={commentDraft}
+                  onChange={(e) => setCommentDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") addComment();
+                  }}
+                  placeholder="Add a comment"
+                  maxLength={1000}
+                  className={`${inputStyle} mt-0 flex-1`}
+                />
+                <button
+                  onClick={addComment}
+                  className="bg-[#d6a437] text-black rounded-full px-5 text-sm font-semibold"
+                >
+                  Post
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* EXHIBITION DETAILS */}
@@ -2146,6 +2782,14 @@ export default function Home() {
         </div>
       )}
 
+      {/* TOAST */}
+
+      {toast && (
+        <div className="fixed bottom-24 md:bottom-8 left-1/2 -translate-x-1/2 z-[300] bg-black text-white text-sm rounded-full px-5 py-3 shadow-xl max-w-[90vw] text-center">
+          {toast}
+        </div>
+      )}
+
       {/* MOBILE BOTTOM NAVIGATION */}
 
       <nav
@@ -2158,7 +2802,7 @@ export default function Home() {
             key={item.name}
             onClick={() => goTo(item.name)}
             aria-label={item.name}
-            className={`flex flex-col items-center text-[10px] px-3 py-1 ${
+            className={`relative flex flex-col items-center text-[10px] px-3 py-1 ${
               activePage === item.name ? "text-[#d6a437] font-bold" : muted
             } ${
               item.name === "Upload"
@@ -2168,6 +2812,11 @@ export default function Home() {
           >
             <span className="text-xl leading-none">{item.icon}</span>
             {item.name !== "Upload" && <span className="mt-1">{item.name}</span>}
+            {item.name === "Chats" && totalUnread > 0 && (
+              <span className="absolute top-0 right-1 bg-[#d6a437] text-black text-[9px] rounded-full min-w-4 h-4 px-1 flex items-center justify-center font-bold">
+                {totalUnread}
+              </span>
+            )}
           </button>
         ))}
       </nav>
