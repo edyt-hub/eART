@@ -205,6 +205,60 @@ function exhibitionStatus(dateText: string, today: Date | null) {
   return a > b ? "Upcoming" : "Ended";
 }
 
+// Country name (as written on the globe or in profiles) -> two-letter flag code.
+// Flags are shown as images because flag emoji don't render on Windows.
+const flagCodes: Record<string, string> = {
+  "afghanistan": "af", "albania": "al", "algeria": "dz", "angola": "ao", "antarctica": "aq",
+  "argentina": "ar", "armenia": "am", "australia": "au", "austria": "at", "azerbaijan": "az",
+  "bahamas": "bs", "bangladesh": "bd", "belarus": "by", "belgium": "be", "belize": "bz",
+  "benin": "bj", "bhutan": "bt", "bolivia": "bo", "bosnia and herz.": "ba",
+  "bosnia and herzegovina": "ba", "botswana": "bw", "brazil": "br", "brunei": "bn",
+  "bulgaria": "bg", "burkina faso": "bf", "burundi": "bi", "cambodia": "kh", "cameroon": "cm",
+  "canada": "ca", "central african rep.": "cf", "central african republic": "cf", "chad": "td",
+  "chile": "cl", "china": "cn", "colombia": "co", "congo": "cg", "republic of the congo": "cg",
+  "costa rica": "cr", "côte d'ivoire": "ci", "cote d'ivoire": "ci", "ivory coast": "ci",
+  "croatia": "hr", "cuba": "cu", "cyprus": "cy", "n. cyprus": "cy", "czechia": "cz",
+  "czech republic": "cz", "dem. rep. congo": "cd", "democratic republic of the congo": "cd",
+  "denmark": "dk", "djibouti": "dj", "dominican rep.": "do", "dominican republic": "do",
+  "ecuador": "ec", "egypt": "eg", "el salvador": "sv", "eq. guinea": "gq",
+  "equatorial guinea": "gq", "eritrea": "er", "estonia": "ee", "eswatini": "sz",
+  "ethiopia": "et", "falkland is.": "fk", "fiji": "fj", "finland": "fi", "france": "fr",
+  "fr. s. antarctic lands": "tf", "gabon": "ga", "gambia": "gm", "georgia": "ge",
+  "germany": "de", "ghana": "gh", "greece": "gr", "greenland": "gl", "guatemala": "gt",
+  "guinea": "gn", "guinea-bissau": "gw", "guyana": "gy", "haiti": "ht", "honduras": "hn",
+  "hungary": "hu", "iceland": "is", "india": "in", "indonesia": "id", "iran": "ir",
+  "iraq": "iq", "ireland": "ie", "israel": "il", "italy": "it", "jamaica": "jm",
+  "japan": "jp", "jordan": "jo", "kazakhstan": "kz", "kenya": "ke", "kosovo": "xk",
+  "kuwait": "kw", "kyrgyzstan": "kg", "laos": "la", "latvia": "lv", "lebanon": "lb",
+  "lesotho": "ls", "liberia": "lr", "libya": "ly", "lithuania": "lt", "luxembourg": "lu",
+  "macedonia": "mk", "north macedonia": "mk", "madagascar": "mg", "malawi": "mw",
+  "malaysia": "my", "mali": "ml", "mauritania": "mr", "mexico": "mx", "moldova": "md",
+  "mongolia": "mn", "montenegro": "me", "morocco": "ma", "mozambique": "mz", "myanmar": "mm",
+  "namibia": "na", "nepal": "np", "netherlands": "nl", "new caledonia": "nc",
+  "new zealand": "nz", "nicaragua": "ni", "niger": "ne", "nigeria": "ng",
+  "north korea": "kp", "norway": "no", "oman": "om", "pakistan": "pk", "palestine": "ps",
+  "panama": "pa", "papua new guinea": "pg", "paraguay": "py", "peru": "pe",
+  "philippines": "ph", "poland": "pl", "portugal": "pt", "puerto rico": "pr", "qatar": "qa",
+  "romania": "ro", "russia": "ru", "rwanda": "rw", "saudi arabia": "sa", "senegal": "sn",
+  "serbia": "rs", "sierra leone": "sl", "slovakia": "sk", "slovenia": "si",
+  "solomon is.": "sb", "somalia": "so", "somaliland": "so", "south africa": "za",
+  "south korea": "kr", "s. sudan": "ss", "south sudan": "ss", "spain": "es",
+  "sri lanka": "lk", "sudan": "sd", "suriname": "sr", "sweden": "se", "switzerland": "ch",
+  "syria": "sy", "taiwan": "tw", "tajikistan": "tj", "tanzania": "tz", "thailand": "th",
+  "timor-leste": "tl", "togo": "tg", "trinidad and tobago": "tt", "tunisia": "tn",
+  "turkey": "tr", "turkmenistan": "tm", "uganda": "ug", "ukraine": "ua",
+  "united arab emirates": "ae", "united kingdom": "gb", "uk": "gb",
+  "united states of america": "us", "united states": "us", "usa": "us", "uruguay": "uy",
+  "uzbekistan": "uz", "vanuatu": "vu", "venezuela": "ve", "vietnam": "vn",
+  "w. sahara": "eh", "yemen": "ye", "zambia": "zm", "zimbabwe": "zw",
+};
+
+// Returns a flag image URL for a country name, or "" if we don't know it.
+function countryFlagUrl(name: string, width = 80) {
+  const code = flagCodes[(name || "").trim().toLowerCase()];
+  return code ? `https://flagcdn.com/w${width}/${code}.png` : "";
+}
+
 // "10:42" for today, otherwise a short date.
 function shortTime(iso: string) {
   const d = new Date(iso);
@@ -350,6 +404,7 @@ export default function Home() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [globeSize, setGlobeSize] = useState({ width: 900, height: 650 });
+  const [hoverPolygon, setHoverPolygon] = useState<any>(null);
 
   // Set after mount (not during render) so server and browser can't disagree.
   const [currentDate, setCurrentDate] = useState<Date | null>(null);
@@ -389,6 +444,18 @@ export default function Home() {
     update();
     media.addEventListener?.("change", update);
     return () => media.removeEventListener?.("change", update);
+  }, []);
+
+  // Restore the theme the person chose last time.
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("eart-theme");
+      if (saved === "light" || saved === "dark" || saved === "system") {
+        setTheme(saved);
+      }
+    } catch {
+      /* storage unavailable (private mode): keep the default */
+    }
   }, []);
 
   // Keep currentDate fresh: set it now, then again just after each midnight,
@@ -828,6 +895,15 @@ export default function Home() {
     setTimeout(() => setToast(""), 2400);
   }
 
+  function changeTheme(option: "light" | "dark" | "system") {
+    setTheme(option);
+    try {
+      localStorage.setItem("eart-theme", option);
+    } catch {
+      /* ignore */
+    }
+  }
+
   function goTo(page: string) {
     setActivePage(page);
     setSelectedCountry("");
@@ -1023,19 +1099,24 @@ export default function Home() {
   async function addComment() {
     const text = commentDraft.trim();
     if (!text || !openArtwork?.id) return;
-    if (!currentUserId) return showToast("Log in to comment.");
     const supabase = getSupabase();
-    if (!supabase) return;
+    if (!supabase) return showToast("Supabase is not configured.");
+
+    // Ask Supabase who is signed in right now, instead of trusting stored state.
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) return showToast("Your session has expired. Please log in again.");
 
     const { data, error } = await supabase
       .from("comments")
-      .insert({ artwork_id: openArtwork.id, user_id: currentUserId, text })
+      .insert({ artwork_id: openArtwork.id, user_id: user.id, text })
       .select("*")
       .single();
 
     if (error) {
       console.error("Comment error:", error);
-      return showToast("Could not post comment.");
+      return showToast(error.message || "Could not post comment.");
     }
     setComments((prev) => [...prev, data as ArtComment]);
     setCommentDraft("");
@@ -1795,9 +1876,21 @@ export default function Home() {
             <p className="text-xs uppercase tracking-[0.25em] text-[#a17a29] mb-3">
               {selectedCountry || "The world"}
             </p>
-            <h1 className="text-4xl md:text-5xl font-semibold tracking-tight">
-              {selectedCountry ? `Art from ${selectedCountry}.` : "Explore the world."}
-            </h1>
+            <div className="flex items-center gap-4">
+              {selectedCountry && countryFlagUrl(selectedCountry, 160) && (
+                <img
+                  src={countryFlagUrl(selectedCountry, 160)}
+                  alt={`Flag of ${selectedCountry}`}
+                  onError={(e) => {
+                    e.currentTarget.style.display = "none";
+                  }}
+                  className="h-10 md:h-12 w-auto rounded-sm shadow-md border border-black/10"
+                />
+              )}
+              <h1 className="text-4xl md:text-5xl font-semibold tracking-tight">
+                {selectedCountry ? `Art from ${selectedCountry}.` : "Explore the world."}
+              </h1>
+            </div>
           </div>
 
           <div className="flex items-center gap-3 overflow-x-auto pb-4 mb-6">
@@ -1843,13 +1936,32 @@ export default function Home() {
               <Globe
                 width={globeSize.width}
                 height={globeSize.height}
-                globeImageUrl="//unpkg.com/three-globe/example/img/earth-night.jpg"
-                backgroundColor="rgba(0,0,0,0)"
+                globeImageUrl="//unpkg.com/three-globe/example/img/earth-blue-marble.jpg"
+                bumpImageUrl="//unpkg.com/three-globe/example/img/earth-topology.png"
+                backgroundImageUrl="//unpkg.com/three-globe/example/img/night-sky.png"
+                showAtmosphere={true}
+                atmosphereColor="#9ec9ff"
+                atmosphereAltitude={0.18}
                 polygonsData={countriesGeo}
-                polygonCapColor={() => "rgba(214,164,55,0.30)"}
-                polygonSideColor={() => "rgba(214,164,55,0.08)"}
-                polygonStrokeColor={() => "#6b5420"}
-                polygonLabel={(d: any) => d?.properties?.name || ""}
+                polygonAltitude={(d: any) => (d === hoverPolygon ? 0.03 : 0.006)}
+                polygonCapColor={(d: any) =>
+                  d === hoverPolygon
+                    ? "rgba(214,164,55,0.55)"
+                    : "rgba(214,164,55,0.06)"
+                }
+                polygonSideColor={() => "rgba(0,0,0,0)"}
+                polygonStrokeColor={() => "rgba(255,255,255,0.25)"}
+                polygonsTransitionDuration={200}
+                onPolygonHover={(d: any) => setHoverPolygon(d || null)}
+                polygonLabel={(d: any) => {
+                  const name = d?.properties?.name || "";
+                  const flag = countryFlagUrl(name, 40);
+                  return `<div style="padding:6px 10px;background:rgba(17,17,17,.88);color:#fff;border-radius:8px;font-size:13px;display:flex;align-items:center;gap:8px">${
+                    flag
+                      ? `<img src="${flag}" width="24" style="border-radius:2px" />`
+                      : ""
+                  }${name}</div>`;
+                }}
                 onPolygonClick={enterCountry}
               />
             </div>
@@ -2452,7 +2564,7 @@ export default function Home() {
               {(["light", "dark", "system"] as const).map((option) => (
                 <button
                   key={option}
-                  onClick={() => setTheme(option)}
+                  onClick={() => changeTheme(option)}
                   className={`px-5 py-2 rounded-full text-sm capitalize ${
                     theme === option
                       ? "bg-[#d6a437] text-black"
